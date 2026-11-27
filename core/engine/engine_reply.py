@@ -275,42 +275,101 @@ class EngineReplyService:
         content = msg.get("content")
         if isinstance(content, str) and content.startswith("【工具截图】"):
             return True
-        if isinstance(content, list) and any(
-            isinstance(b, dict) and str(b.get("text") or "").startswith("【工具截图】")
-            for b in content
-        ):
-            return True
+        if isinstance(content, list) and content:
+            if any(
+                isinstance(b, dict) and str(b.get("text") or "").startswith("【工具截图】")
+                for b in content
+            ):
+                return True
+            if all(isinstance(b, dict) and b.get("type") == "image_url" for b in content):
+                return True
         return False
 
+    async def _render_image_only_message(self, attachments: list[dict], native_vision: bool) -> dict | None:
+        """把纯图片附件列表渲染成不含任何文本块的多模态 user 消息；非原生视觉时自动降级文字描述。"""
+        image_store = self.get_image_store()
+        meme_processor = self.get_meme_processor()
+        if not attachments or not image_store:
+            return None
+
+        img_blocks: list[dict] = []
+        descriptions: list[str] = []
+        for attachment in attachments:
+            image_data = image_store.read_attachment(attachment)
+            if not image_data:
+                continue
+            if native_vision and meme_processor:
+                b64_data = meme_processor.compress_image(
+                    image_data,
+                    max_size=cfg.model.native_vision_max_size,
+                    quality=cfg.model.native_vision_quality,
+                )
+                if b64_data:
+                    img_blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64_data}"},
+                    })
+                    continue
+            desc = await meme_processor.understand_bytes(image_data) if meme_processor else "未知图片"
+            descriptions.append(f"[图片:{desc}]")
+
+        if img_blocks:
+            return {"role": "user", "content": img_blocks}
+        if descriptions:
+            return {"role": "user", "content": " ".join(descriptions)}
+        return None
+
     async def _attach_tool_screenshots(self, tool_result_messages, tool_messages):
-        """把工具产生的截图渲染成多模态图像块塞进本轮上下文。"""
-        if not cfg.LLM_NATIVE_VISION_ENABLED:
-            return
-        attachments = []
+        """把工具产生的截图（单张或多张）渲染成多模态图像块塞进本轮上下文。"""
+        image_only_groups: list[list[dict]] = []
+        labeled_attachments: list[dict] = []
         for tool_message in tool_result_messages:
             data = self._tool_payload(tool_message).get("data")
-            shot = data.get("screenshot") if isinstance(data, dict) else None
-            if isinstance(shot, dict) and shot.get("index"):
-                attachments.append(shot)
-        if not attachments:
+            if not isinstance(data, dict):
+                continue
+            shots: list[dict] = []
+            raw_list = data.get("screenshots")
+            if isinstance(raw_list, list):
+                shots.extend(
+                    s for s in raw_list if isinstance(s, dict) and s.get("index")
+                )
+            single = data.get("screenshot")
+            if isinstance(single, dict) and single.get("index"):
+                shots.append(single)
+            if not shots:
+                continue
+            if data.get("image_only"):
+                image_only_groups.append(shots)
+            else:
+                labeled_attachments.extend(shots)
+
+        if not image_only_groups and not labeled_attachments:
             return
 
-        # 移除上一步旧的【工具截图】，始终只保留最新一步画面，防止多轮操作耗尽图片配额
+        native_vision = cfg.LLM_NATIVE_VISION_ENABLED
+        if not native_vision and not image_only_groups:
+            return
+
+        # 移除上一步旧的【工具截图】/纯图消息，始终只保留最新一步画面，防止多轮操作耗尽图片配额
         tool_messages[:] = [m for m in tool_messages if not self._is_tool_screenshot_msg(m)]
 
-        budget = max(1, cfg.model.native_vision_max_images - self._used_image_slots(tool_messages))
-        for shot in attachments[-max(1, cfg.model.native_vision_max_images):]:
-            if budget <= 0:
-                break
-            message = {
-                "role": "user",
-                "content": f"【工具截图】[img:{shot.get('index')}]",
-                "image_attachments": [shot],
-            }
-            rendered, budget = await self._render_message(
-                message, cfg.LLM_NATIVE_VISION_ENABLED, budget
-            )
-            tool_messages.append(rendered)
+        for group in image_only_groups:
+            rendered = await self._render_image_only_message(group, native_vision)
+            if rendered is not None:
+                tool_messages.append(rendered)
+
+        if native_vision and labeled_attachments:
+            budget = max(1, cfg.model.native_vision_max_images - self._used_image_slots(tool_messages))
+            for shot in labeled_attachments[-max(1, cfg.model.native_vision_max_images):]:
+                if budget <= 0:
+                    break
+                message = {
+                    "role": "user",
+                    "content": f"【工具截图】[img:{shot.get('index')}]",
+                    "image_attachments": [shot],
+                }
+                rendered, budget = await self._render_message(message, native_vision, budget)
+                tool_messages.append(rendered)
 
     def _after_turn(self, chat_id, tools_executed: bool, used_domains: set[str] | None = None) -> None:
         """保留向后兼容的单轮收尾方法。"""

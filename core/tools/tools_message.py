@@ -181,6 +181,7 @@ async def send_qq_file_tool(context, file_path, file_type="auto", caption=None):
     if not file_path:
         return ToolResult(success=False, content="缺少文件路径", error="missing_file_path")
 
+    raw_ref = str(file_path).strip()
     file_path = _resolve_image_path(context, file_path)
     abs_path, err = _ensure_sendable_path(file_path)
     if not abs_path:
@@ -195,6 +196,24 @@ async def send_qq_file_tool(context, file_path, file_type="auto", caption=None):
             content=f"文件不存在，也无法在项目挂载目录里找到同名文件：{file_path}",
             error="file_not_found",
         )
+
+    image_store = getattr(context, "image_store", None)
+    is_master_only_fn = getattr(image_store, "is_master_only", None)
+    if callable(is_master_only_fn) and (is_master_only_fn(raw_ref) or is_master_only_fn(abs_path)):
+        is_master_private = (
+            str(getattr(context, "mode", "") or "") == "private"
+            and cfg.is_master_qq(getattr(context, "chat_id", ""))
+        )
+        if not is_master_private:
+            logger.warning(
+                f"[Tool] 拦截隐私图片外发: mode={getattr(context, 'mode', '')} "
+                f"chat_id={getattr(context, 'chat_id', '')} ref={raw_ref}"
+            )
+            return ToolResult(
+                success=False,
+                content="宿舍摄像头照片和电脑桌面截图涉及隐私，禁止发送到群聊或非主人会话；你只能自己看并用文字回应。",
+                error="privacy_blocked",
+            )
 
     suffix = os.path.splitext(abs_path)[1].lower()
     if file_type == "auto":

@@ -39,8 +39,8 @@ def _stub(name: str, payload: dict) -> str:
     if domain is not None and domain.stub is not None:
         text = domain.stub(payload)
     else:
-        # 其他工具本来就不长，保守地保留开头
-        text = str(payload.get("content") or "").replace("\n", " ")
+        # 其他工具本来就不长，保守地保留开头；空内容工具（如 capture_frame）保留工具名
+        text = str(payload.get("content") or "").replace("\n", " ").strip() or (name or "tool")
 
     if note:
         text += f" 备注:{note}"

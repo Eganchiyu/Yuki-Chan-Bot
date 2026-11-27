@@ -345,6 +345,16 @@ class ToolsConfig:
         comment="外部语料库抽样要排除的主题（逗号分隔；高点赞TAG 是整帖标签堆，几乎全是他人角色名）",
         section="tools",
     )
+    camera_bridge_url: str = config_field(
+        "http://127.0.0.1:8779",
+        comment="宿主机外置摄像头与桌面抓屏 Bridge 服务地址",
+        section="tools",
+    )
+    camera_timeout: float = config_field(
+        12.0,
+        comment="capture_frame 单次抓拍请求超时秒数",
+        section="tools",
+    )
 
 
 @dataclass

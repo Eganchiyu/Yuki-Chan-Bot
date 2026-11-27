@@ -30,9 +30,10 @@ class ImageStore:
         self._counter = (self._counter + 1) % 1000
         return f"{self._counter:03d}"
 
-    def register(self, image_data: bytes, url: str = "", ext: str = ".jpg") -> str:
+    def register(self, image_data: bytes, url: str = "", ext: str = ".jpg", *, master_only: bool = False) -> str:
         """
         保存图片到磁盘并注册索引，返回短索引字符串。
+        master_only=True 表示涉及宿主机隐私（如宿舍摄像头、电脑桌面截图），禁止外发至群聊或非主人会话。
         """
         attachment_id = uuid.uuid4().hex
         save_path = os.path.join(self.store_dir, f"{attachment_id}{ext}")
@@ -55,6 +56,7 @@ class ImageStore:
                 "id": attachment_id,
                 "round": self._current_round,
                 "url": url,
+                "master_only": bool(master_only),
             }
 
         logger.debug(f"[ImageStore] 注册 [{idx}] -> {save_path}")
@@ -64,6 +66,26 @@ class ImageStore:
         """索引 -> 绝对路径，不存在返回 None。"""
         entry = self._index.get(idx)
         return entry["path"] if entry else None
+
+    def is_master_only(self, ref: str) -> bool:
+        """判断给定 [img:XXX] 索引或文件路径是否属于仅限主人私聊外发的隐私图。"""
+        raw = str(ref or "").strip()
+        if not raw:
+            return False
+        if raw.startswith("[img:") and raw.endswith("]"):
+            idx = raw[5:-1].strip()
+            with self._lock:
+                entry = self._index.get(idx)
+                return bool(entry and entry.get("master_only"))
+        abs_ref = os.path.abspath(raw)
+        with self._lock:
+            entry = self._index.get(raw)
+            if entry is not None:
+                return bool(entry.get("master_only"))
+            for item in self._index.values():
+                if item.get("master_only") and os.path.abspath(item.get("path") or "") == abs_ref:
+                    return True
+        return False
 
     def resolve_attachment_path(self, attachment: dict) -> str | None:
         """按索引和唯一 ID 解析附件，避免短索引复用串图。"""

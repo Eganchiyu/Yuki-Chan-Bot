@@ -12,7 +12,7 @@ from core.focus.domains.phone import phone_finish_tool, phone_start_tool
 from core.toolchain import MAID_GOAL_BREVITY_HINT, ToolSpec
 
 from .tools_browser import browser_action_tool
-
+from .tools_camera import capture_frame_tool
 from .tools_diary import search_diary_tool
 from .tools_maid import delegate_to_maid_tool, stop_maid_tool
 from .tools_media import download_file_tool, generate_image_tool
@@ -611,6 +611,18 @@ TOOL_SPECS = [
             },
         },
         handler=browser_action_tool,
+    ),
+    ToolSpec(
+        name="capture_frame",
+        description=(
+            "通过宿舍桌面外置摄像头抓拍一张实时照片，并同时截取当前电脑屏幕画面，一并传给你查看（返回两张图：第 1 张为宿舍摄像头照片，第 2 张为电脑桌面截图）。"
+            "主人私聊和群聊均可随时调用；群聊里只能自己看并用文字回应，禁止将这两张图发送到群里；仅主人私聊允许用 send_qq_file 发送（索引见返回的 screenshots[].index，写作 [img:XXX]）。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {},
+        },
+        handler=capture_frame_tool,
     ),
     ToolSpec(
         name="browser_finish",

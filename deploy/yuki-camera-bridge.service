@@ -1,0 +1,21 @@
+[Unit]
+Description=Yuki 宿主机外置摄像头与桌面抓屏桥接服务（127.0.0.1:8779）
+After=graphical-session.target network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/asumi/Yuki
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/asumi/.Xauthority
+Environment=YUKI_CAMERA_HOST=127.0.0.1
+Environment=YUKI_CAMERA_PORT=8779
+Environment=YUKI_CAMERA_ROTATE=0
+ExecStart=/usr/bin/python3 /home/asumi/Yuki/deploy/camera_bridge.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+StandardOutput=append:/home/asumi/Yuki/logs/camera_bridge.out
+StandardError=append:/home/asumi/Yuki/logs/camera_bridge.out
+
+[Install]
+WantedBy=default.target
