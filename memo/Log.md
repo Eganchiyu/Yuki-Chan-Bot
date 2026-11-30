@@ -134,3 +134,11 @@
 - 原因：新 Key 下 `/v1/models` 只暴露 13 个普通模型 id，`[按次]` 前缀变体返回 `503 model_not_found`（渠道缺失），必须去掉前缀。
 - 选型（单次 `reasoning_effort=high` 探活时延）：`gemini-3.7-flash` 3.5s、`gemini-3.8-flash` 4.1s、`gemini-3.6-flash` 4.1s、`gemini-2.5-flash-lite` 3.0s；`gemini-3.1-pro` 429、`gemini-3.5-flash` 502。取质量与时延折中的 `gemini-3.7-flash`（上游映射 `gemini-3.6-flash-ai`）。
 - 校验：`core.config.loader.load_config()` 解析出 `rua-gemini | https://api.rua.chat/v1 | gemini-3.7-flash | True high True`。
+- 补充操作链步间缓冲时延：`browser_action` 新增 `step_delay`（默认 `0.25s`，单步可用 `delay` 覆盖），在交互/导航类步骤后自动间隔，防止连续快操点空或吞键；`tests/test_browser_focus.py` 12 passed。
+- 根治自动下滑坐标漂移（如 16personalities 连选多题）：`VIEWPORT_PROBE_JS` 缓存主帧活 DOM 引用 `window.__yukiNodes`，`click_at` 返回 `navigated` 仅在真正跳页/新开标签时清缓存；`resolve_dom_ref_point` / `resolve_backend_node_point` / `resolve_selector_point` 点击前自动等待平滑滚动停稳（60ms 采样 Δ≤2px，上限 450ms）并实时重算当前坐标；`tests/test_browser_focus.py` + `tests/test_focus_contract.py` 34 passed。
+
+## 2026-11-27 生图模型切到 rua.chat
+
+- `configs/config.yaml` 生图三项：`image_gen: "[24k]gpt-image-2.6-sunburst"`、`image_gen_url: https://api.rua.chat/v1`、`image_gen_api_key: sk-0HgV…QK1g`（原为 `amkr.sparrived.xyz` + `amkr_ak_…`）。
+- 该 Key 的 `/v1/models` 里确认存在 `[24k]gpt-image-2.6-sunburst` 及 `gpt-image-2.6(-sunburst/-flare)`、`qwen-image-*`、`flux*` 等生图模型；注意聊天类 `[按次]` 前缀已失效，生图 `[24k]` 前缀有效。
+- 校验：`cfg.IMAGE_GEN_MODEL/URL/API_KEY` 解析正常。生效仍需重启容器。
