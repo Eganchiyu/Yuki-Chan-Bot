@@ -399,6 +399,64 @@ async def test_jargon_store_thresholds_inference_and_matching(tmp_path):
         store.close()
 
 
+def test_style_habits_vector_recall_threshold_and_dedup(tmp_path):
+    """向量召回：相似度阈值过滤、近义条目去重、近义簇冷却共享。"""
+    import chromadb
+    import numpy as np
+
+    from modules.memory.style_selector import select_style_habits
+    from modules.memory.style_store import StyleStore
+    from modules.memory.style_vector import StyleVectorIndex
+
+    axes = {"惊": 0, "吃": 1, "图": 2}
+
+    def fake_embed(texts):
+        out = np.zeros((len(texts), 4), dtype=np.float32)
+        for i, t in enumerate(texts):
+            hit = False
+            for ch, k in axes.items():
+                if ch in t:
+                    out[i, k] += 1.0
+                    hit = True
+            # 区分同簇近义条目：带 B 的略偏第 4 轴
+            out[i, 3] = 0.3 if "B" in t else 0.0
+            if not hit:
+                out[i, 3] = 1.0
+        return out / np.linalg.norm(out, axis=1, keepdims=True)
+
+    store = StyleStore(str(tmp_path / "style.db"))
+    try:
+        store.record_habits(
+            "1",
+            [("震惊疑惑", "使用 何！？"), ("惊讶B", "使用 何！？B"), ("看到吃的", "复读 给我看饿了"), ("无关话题", "使用 xx")],
+        )
+        col = chromadb.EphemeralClient().get_or_create_collection(
+            name="t_style", metadata={"hnsw:space": "cosine"}
+        )
+        idx = StyleVectorIndex(fake_embed, col, store)
+
+        picked = select_style_habits(
+            "1", "好惊讶", store=store, vector_index=idx, limit=3,
+            cooldown_seconds=180.0, now=1000.0, min_similarity=0.5, dedup_similarity=0.9,
+        )
+        # 两条"惊"近义只留一条；"吃"/无关低于阈值不入选
+        assert len(picked) == 1 and "何" in picked[0].style
+
+        again = select_style_habits(
+            "1", "好惊讶", store=store, vector_index=idx, limit=3,
+            cooldown_seconds=180.0, now=1050.0, min_similarity=0.5, dedup_similarity=0.9,
+        )
+        assert again == []  # 近义簇共享冷却，另一条同簇也不会顶上来
+
+        eat = select_style_habits(
+            "1", "晚上想吃点什么", store=store, vector_index=idx, limit=3,
+            cooldown_seconds=180.0, now=1060.0, min_similarity=0.5, dedup_similarity=0.9,
+        )
+        assert len(eat) == 1 and "饿" in eat[0].style
+    finally:
+        store.close()
+
+
 async def test_style_habits_store_cooldown_and_extraction(tmp_path):
     """情境表达习惯累加计数、分词重叠选择 + 冷却防刷屏、以及仅从 user 消息抽取。"""
     import json

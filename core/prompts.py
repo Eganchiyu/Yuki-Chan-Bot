@@ -255,6 +255,8 @@ async def build_chat_context(yuki, chat_id: str, combined_text: str, history_dic
                 combined_text,
                 limit=style_limit,
                 cooldown_seconds=style_cooldown,
+                min_similarity=float(getattr(cfg, "STYLE_MIN_SIMILARITY", 0.55)),
+                dedup_similarity=float(getattr(cfg, "STYLE_DEDUP_SIMILARITY", 0.82)),
             )
             style_hint = format_style_habits_hint(picked_styles)
             if style_hint:

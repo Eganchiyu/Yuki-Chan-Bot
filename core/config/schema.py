@@ -202,6 +202,12 @@ class RAGConfig:
     style_cooldown_seconds: int = config_field(
         180, comment="同一表达习惯的重复注入冷却秒数", section="rag"
     )
+    style_min_similarity: float = config_field(
+        0.55, comment="表达习惯向量召回的最低余弦相似度，低于则不注入", section="rag"
+    )
+    style_dedup_similarity: float = config_field(
+        0.82, comment="同轮注入的表达习惯两两近义去重阈值（余弦相似度）", section="rag"
+    )
 
 
 @dataclass
@@ -527,6 +533,8 @@ _LEGACY_ALIASES: dict[str, tuple[str, ...]] = {
     "STYLE_LEARNING_ENABLED": ("rag", "style_learning_enabled"),
     "STYLE_INJECT_LIMIT": ("rag", "style_inject_limit"),
     "STYLE_COOLDOWN_SECONDS": ("rag", "style_cooldown_seconds"),
+    "STYLE_MIN_SIMILARITY": ("rag", "style_min_similarity"),
+    "STYLE_DEDUP_SIMILARITY": ("rag", "style_dedup_similarity"),
     "DEBOUNCE_TIME": ("timing", "debounce_time"),
     "SENTENCE_SPLIT_ENABLED": ("timing", "sentence_split_enabled"),
     "SENTENCE_SPLIT_MIN_LENGTH": ("timing", "sentence_split_min_length"),
