@@ -142,3 +142,7 @@
 - `configs/config.yaml` 生图三项：`image_gen: "[24k]gpt-image-2.6-sunburst"`、`image_gen_url: https://api.rua.chat/v1`、`image_gen_api_key: sk-0HgV…QK1g`（原为 `amkr.sparrived.xyz` + `amkr_ak_…`）。
 - 该 Key 的 `/v1/models` 里确认存在 `[24k]gpt-image-2.6-sunburst` 及 `gpt-image-2.6(-sunburst/-flare)`、`qwen-image-*`、`flux*` 等生图模型；注意聊天类 `[按次]` 前缀已失效，生图 `[24k]` 前缀有效。
 - 校验：`cfg.IMAGE_GEN_MODEL/URL/API_KEY` 解析正常。生效仍需重启容器。
+
+## 2026-12-11 Yuki Live2D 面部九宫格
+
+- 用归档 Yuki 模型的头部 X/Y 参数（−30、0、+30）渲染九个姿态，统一放大裁切面部，输出 `output/yuki_face_9grid.png`（1936×1936）。已检查九格均有图像且互不重复。
