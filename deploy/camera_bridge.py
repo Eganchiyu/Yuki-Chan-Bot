@@ -18,8 +18,11 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 HOST = os.environ.get("YUKI_CAMERA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("YUKI_CAMERA_PORT", "8779"))
@@ -45,6 +48,134 @@ SCREEN_TIMEOUT = float(os.environ.get("YUKI_SCREEN_CMD_TIMEOUT", "6"))
 
 _CAMERA_LOCK = threading.Lock()
 _SCREEN_LOCK = threading.Lock()
+_CHROME_LOCK = threading.Lock()
+
+CHROME_UNIT = os.environ.get("YUKI_CHROME_UNIT", "yuki-chrome.service")
+CHROME_CDP_PORT = int(os.environ.get("YUKI_CHROME_CDP_PORT", "9222"))
+_chrome_owned_by_yuki = False
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_cdp_ready(port: int = CHROME_CDP_PORT, timeout: float = 1.5) -> bool:
+    """无代理探测本机 Chrome CDP 调试端口是否就绪。"""
+    url = f"http://127.0.0.1:{port}/json/version"
+    try:
+        with _NO_PROXY_OPENER.open(url, timeout=timeout) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:
+        return False
+
+
+def _is_chrome_service_active(unit: str = CHROME_UNIT) -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", unit],
+            timeout=3,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def chrome_status() -> dict[str, Any]:
+    with _CHROME_LOCK:
+        owned = _chrome_owned_by_yuki
+    return {
+        "ok": True,
+        "unit": CHROME_UNIT,
+        "cdp_port": CHROME_CDP_PORT,
+        "cdp_ready": _is_cdp_ready(),
+        "service_active": _is_chrome_service_active(),
+        "owned_by_yuki": owned,
+    }
+
+
+def chrome_start(wait_timeout: float = 12.0) -> dict[str, Any]:
+    """按需拉起 yuki-chrome.service；若 CDP 已在线则直接复用且不接管生命周期。"""
+    global _chrome_owned_by_yuki
+    with _CHROME_LOCK:
+        if _is_cdp_ready():
+            return {
+                "ok": True,
+                "already_running": True,
+                "launched": False,
+                "owned_by_yuki": _chrome_owned_by_yuki,
+            }
+
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", CHROME_UNIT],
+                timeout=3,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            res = subprocess.run(
+                ["systemctl", "--user", "start", CHROME_UNIT],
+                timeout=10,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"systemctl_start_error: {exc}"}
+
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+            return {"ok": False, "error": f"systemctl_start_failed: {err}"}
+
+        deadline = time.monotonic() + max(2.0, wait_timeout)
+        while time.monotonic() < deadline:
+            if _is_cdp_ready(timeout=1.0):
+                _chrome_owned_by_yuki = True
+                return {
+                    "ok": True,
+                    "already_running": False,
+                    "launched": True,
+                    "owned_by_yuki": True,
+                }
+            time.sleep(0.3)
+
+        # 启动超时则回收，避免残留空窗口
+        subprocess.run(
+            ["systemctl", "--user", "stop", CHROME_UNIT],
+            timeout=8,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        _chrome_owned_by_yuki = False
+        return {"ok": False, "error": "chrome_cdp_start_timeout"}
+
+
+def chrome_stop(*, force: bool = False) -> dict[str, Any]:
+    """关闭由 Yuki 按需拉起的 yuki-chrome.service；绝不误杀机主自己打开的 Chrome。"""
+    global _chrome_owned_by_yuki
+    with _CHROME_LOCK:
+        if not force and not _chrome_owned_by_yuki:
+            return {
+                "ok": True,
+                "stopped": False,
+                "reason": "not_owned",
+                "owned_by_yuki": False,
+            }
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "stop", CHROME_UNIT],
+                timeout=10,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"systemctl_stop_error: {exc}"}
+
+        _chrome_owned_by_yuki = False
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+            return {"ok": False, "error": f"systemctl_stop_failed: {err}"}
+        return {"ok": True, "stopped": True, "owned_by_yuki": False}
 
 
 def resolve_camera_device(
@@ -310,6 +441,35 @@ class CameraBridgeHandler(BaseHTTPRequestHandler):
                 self._send_jpeg(data)
             else:
                 self._send_json(503, {"ok": False, "error": err})
+            return
+
+        if path == "/chrome/status":
+            self._send_json(200, chrome_status())
+            return
+
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query)
+        # 丢弃可选请求体，避免 keep-alive 粘包
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 0:
+            try:
+                self.rfile.read(min(length, 65536))
+            except Exception:
+                pass
+
+        if path == "/chrome/start":
+            payload = chrome_start()
+            self._send_json(200 if payload.get("ok") else 503, payload)
+            return
+
+        if path == "/chrome/stop":
+            force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+            payload = chrome_stop(force=force)
+            self._send_json(200 if payload.get("ok") else 500, payload)
             return
 
         self._send_json(404, {"ok": False, "error": "not_found"})

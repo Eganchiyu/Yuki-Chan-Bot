@@ -1,5 +1,5 @@
 # core/outbound_sender.py
-"""出站消息分段发送服务：封装表情包抽样检索、语义断句、Filtered 彩蛋、语音与截屏缓冲记账。"""
+"""出站消息分段发送服务：封装表情包抽样检索、Filtered 彩蛋、语音与截屏缓冲记账。"""
 from __future__ import annotations
 
 import asyncio
@@ -89,6 +89,8 @@ class OutboundReplySender:
         meme_match: re.Match[str],
         shot_live_buffer: Any,
         context: dict | None = None,
+        *,
+        sleep_after: bool = True,
     ) -> None:
         sticker_manager = self._get_sticker_manager()
         if not sticker_manager:
@@ -120,7 +122,8 @@ class OutboundReplySender:
             segments=[{"type": "image", "data": {"file": image_path}}],
             message_id=sent_id,
         )
-        await asyncio.sleep(_MEME_SENT_SLEEP)
+        if sleep_after:
+            await asyncio.sleep(_MEME_SENT_SLEEP)
 
     async def send_text_segment(
         self,
@@ -129,6 +132,8 @@ class OutboundReplySender:
         part: str,
         shot_live_buffer: Any,
         context: dict | None = None,
+        *,
+        sleep_after: bool = True,
     ) -> None:
         sent_raw = await self._get_sender().send(chat_id, part, mode=send_mode)
         sent_id = (
@@ -147,7 +152,8 @@ class OutboundReplySender:
             segments=[{"type": "text", "data": {"text": part}}],
             message_id=sent_id,
         )
-        await asyncio.sleep(_TEXT_SENT_SLEEP)
+        if sleep_after:
+            await asyncio.sleep(_TEXT_SENT_SLEEP)
 
     async def send_reply(self, context: dict) -> dict:
         """发送文本、表情包分段或语音回复。"""
@@ -204,33 +210,47 @@ class OutboundReplySender:
         except ImportError:
             shot_live_buffer = None
 
+        segments: list[tuple[str, str, re.Match[str] | None]] = []
         for part_idx, part in enumerate(parts):
             part = part.strip()
             if not part:
                 continue
-
             meme_match = _MEME_FULLMATCH_RE.fullmatch(part)
             if meme_match:
-                if part_idx not in keep_set:
-                    logger.debug(f"[Pipeline] 表情包被随机丢弃: {part}")
+                kind = "meme" if part_idx in keep_set else "discard"
+                segments.append((kind, part, meme_match))
+            else:
+                segments.append(("text", part, None))
+
+        last_send_idx = max(
+            (idx for idx, (kind, _, _) in enumerate(segments) if kind != "discard"),
+            default=-1,
+        )
+        for idx, (kind, part, meme_match) in enumerate(segments):
+            has_more = idx < last_send_idx
+            if kind == "discard":
+                logger.debug(f"[Pipeline] 表情包被随机丢弃: {part}")
+                if has_more:
                     await asyncio.sleep(_MEME_DISCARD_SLEEP)
-                    continue
+                continue
+            if kind == "meme" and meme_match is not None:
                 await self.send_meme_segment(
-                    chat_id, send_mode, meme_match, shot_live_buffer, context=context
+                    chat_id,
+                    send_mode,
+                    meme_match,
+                    shot_live_buffer,
+                    context=context,
+                    sleep_after=has_more,
                 )
             else:
-                if getattr(cfg, "SENTENCE_SPLIT_ENABLED", True):
-                    from core.sentence_splitter import split_text_with_llm
-
-                    sub_parts = await split_text_with_llm(part)
-                else:
-                    sub_parts = [part]
-                for sub_part in sub_parts:
-                    sub_part = sub_part.strip()
-                    if sub_part:
-                        await self.send_text_segment(
-                            chat_id, send_mode, sub_part, shot_live_buffer, context=context
-                        )
+                await self.send_text_segment(
+                    chat_id,
+                    send_mode,
+                    part,
+                    shot_live_buffer,
+                    context=context,
+                    sleep_after=has_more,
+                )
 
         logger.info(f"[Pipeline] 发送完成，内容: {answer_text[:80]}")
         return context

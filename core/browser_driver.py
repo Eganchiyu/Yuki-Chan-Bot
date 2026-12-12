@@ -168,6 +168,8 @@ class CdpSession:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._inflight_reqs: dict[str, float] = {}
+        self._req_meta: dict[str, dict[str, str]] = {}
+        self._failed_requests: list[dict[str, Any]] = []
         self._last_net_activity: float = time.monotonic()
         self._nav_seq: int = 0
         self._child_sessions: dict[str, str] = {}  # targetId -> sessionId
@@ -207,6 +209,8 @@ class CdpSession:
                 fut.set_exception(BrowserUnavailableError("CDP 连接已关闭"))
         self._pending.clear()
         self._inflight_reqs.clear()
+        self._req_meta.clear()
+        self._failed_requests.clear()
         self._child_sessions.clear()
         self._session_to_target.clear()
         self._visible_child_sids.clear()
@@ -249,16 +253,53 @@ class CdpSession:
 
         if method == "Network.requestWillBeSent":
             rtype = str(params.get("type") or "")
-            if rtype in ("Document", "XHR", "Fetch", "Script", "Stylesheet"):
-                req_id = str(params.get("requestId") or "")
-                if req_id:
-                    self._inflight_reqs[req_id] = now
-                    self._last_net_activity = now
-        elif method in ("Network.loadingFinished", "Network.loadingFailed"):
             req_id = str(params.get("requestId") or "")
+            if req_id and rtype in ("Document", "XHR", "Fetch", "Script", "Stylesheet"):
+                self._inflight_reqs[req_id] = now
+                self._last_net_activity = now
+                req_obj = params.get("request") or {}
+                self._req_meta[req_id] = {
+                    "url": str(req_obj.get("url") or "")[:240],
+                    "method": str(req_obj.get("method") or "GET"),
+                    "type": rtype,
+                }
+                if len(self._req_meta) > 120:
+                    for old_id in list(self._req_meta.keys())[:40]:
+                        self._req_meta.pop(old_id, None)
+        elif method == "Network.responseReceived":
+            req_id = str(params.get("requestId") or "")
+            resp = params.get("response") or {}
+            status = int(resp.get("status") or 0)
+            rtype = str(params.get("type") or (self._req_meta.get(req_id) or {}).get("type") or "")
+            if status >= 400 and rtype in ("Document", "XHR", "Fetch"):
+                meta = self._req_meta.get(req_id) or {}
+                self._record_failed_request({
+                    "method": meta.get("method") or "GET",
+                    "url": str(resp.get("url") or meta.get("url") or "")[:240],
+                    "status": status,
+                    "reason": str(resp.get("statusText") or f"HTTP {status}"),
+                })
+        elif method == "Network.loadingFinished":
+            req_id = str(params.get("requestId") or "")
+            self._req_meta.pop(req_id, None)
             if req_id in self._inflight_reqs:
                 self._inflight_reqs.pop(req_id, None)
                 self._last_net_activity = now
+        elif method == "Network.loadingFailed":
+            req_id = str(params.get("requestId") or "")
+            meta = self._req_meta.pop(req_id, None) or {}
+            if req_id in self._inflight_reqs:
+                self._inflight_reqs.pop(req_id, None)
+                self._last_net_activity = now
+            if not params.get("canceled"):
+                rtype = str(params.get("type") or meta.get("type") or "")
+                if rtype in ("Document", "XHR", "Fetch") and meta.get("url"):
+                    self._record_failed_request({
+                        "method": meta.get("method") or "GET",
+                        "url": meta["url"],
+                        "status": 0,
+                        "reason": str(params.get("errorText") or "loading_failed"),
+                    })
         elif method in ("Page.frameNavigated", "Page.loadEventFired", "Page.frameStartedLoading"):
             if not msg.get("sessionId"):
                 self._nav_seq += 1
@@ -276,6 +317,16 @@ class CdpSession:
             tid = self._session_to_target.pop(sid, None)
             if tid:
                 self._child_sessions.pop(tid, None)
+
+    def _record_failed_request(self, item: dict[str, Any]) -> None:
+        self._failed_requests.append(item)
+        if len(self._failed_requests) > 12:
+            self._failed_requests = self._failed_requests[-12:]
+
+    def consume_failed_requests(self) -> list[dict[str, Any]]:
+        items = list(self._failed_requests)
+        self._failed_requests.clear()
+        return items
 
     def active_inflight_count(self, max_age_sec: float = 2.5) -> int:
         now = time.monotonic()
@@ -323,6 +374,7 @@ class BrowserDriver:
         self._cdp: CdpSession | None = None
         self._target_id: str = ""
         self._ws_url: str = ""
+        self._auto_launched: bool = False
 
     @staticmethod
     def _tools_cfg():
@@ -332,10 +384,75 @@ class BrowserDriver:
         raw = str(getattr(self._tools_cfg(), "browser_cdp_url", "") or "http://127.0.0.1:9222").strip()
         return raw.rstrip("/")
 
+    def bridge_base_url(self) -> str:
+        raw = str(getattr(self._tools_cfg(), "camera_bridge_url", "") or "http://127.0.0.1:8779").strip()
+        return raw.rstrip("/")
+
+    async def _try_auto_start_chrome(self) -> bool:
+        """CDP 不可达时，尝试通过宿主机 Bridge 按需拉起 yuki-chrome.service。"""
+        base = self.bridge_base_url()
+        if not base:
+            return False
+        endpoint = f"{base}/chrome/start"
+        try:
+            timeout = aiohttp.ClientTimeout(total=15.0, connect=2.0)
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as sess:
+                async with sess.post(endpoint) as resp:
+                    if resp.status != 200:
+                        return False
+                    payload = await resp.json(content_type=None)
+        except Exception as exc:
+            logger.debug(f"[BrowserDriver] 按需拉起宿主机 Chrome 失败 ({endpoint}): {exc}")
+            return False
+
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return False
+        if payload.get("launched"):
+            self._auto_launched = True
+        logger.info(
+            f"[BrowserDriver] 宿主机 Chrome 已就绪 "
+            f"(launched={bool(payload.get('launched'))}, owned={self._auto_launched})"
+        )
+        return True
+
+    async def close_session(self, *, stop_chrome_if_owned: bool = True) -> bool:
+        """断开当前 CDP 会话；若 Chrome 由本轮按需拉起，则通过宿主机 Bridge 自动关闭。"""
+        if self._cdp is not None:
+            try:
+                await self._cdp.close()
+            except Exception:
+                pass
+            self._cdp = None
+        self._target_id = ""
+        self._ws_url = ""
+
+        if not (stop_chrome_if_owned and self._auto_launched):
+            return False
+
+        self._auto_launched = False
+        base = self.bridge_base_url()
+        if not base:
+            return False
+        endpoint = f"{base}/chrome/stop"
+        try:
+            timeout = aiohttp.ClientTimeout(total=10.0, connect=2.0)
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as sess:
+                async with sess.post(endpoint) as resp:
+                    payload = await resp.json(content_type=None) if resp.status < 500 else {}
+            stopped = bool(isinstance(payload, dict) and payload.get("stopped"))
+            logger.info(f"[BrowserDriver] 浏览器聚焦结束，自动关闭按需 Chrome (stopped={stopped})")
+            return stopped
+        except Exception as exc:
+            logger.warning(f"[BrowserDriver] 自动关闭宿主机 Chrome 失败 ({endpoint}): {exc}")
+            return False
+
     async def _http_request(self, path: str, *, method: str = "GET", timeout: float = 3.0) -> str:
         url = f"{self.cdp_base_url()}{path}"
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as sess:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=timeout),
+                trust_env=False,
+            ) as sess:
                 async with sess.request(method, url) as resp:
                     if resp.status >= 400:
                         raise BrowserUnavailableError(f"CDP HTTP {resp.status} ({url})")
@@ -387,7 +504,7 @@ class BrowserDriver:
         self._target_id = target_id
         self._ws_url = ws_url
 
-        for domain in ("Page", "DOM", "Runtime", "Network"):
+        for domain in ("Page", "DOM", "Runtime", "Network", "Accessibility"):
             try:
                 await cdp.call(f"{domain}.enable", timeout=5.0)
             except Exception as exc:
@@ -426,7 +543,12 @@ class BrowserDriver:
             except Exception:
                 pass
 
-        tabs = await self.list_tabs()
+        try:
+            tabs = await self.list_tabs()
+        except BrowserUnavailableError:
+            if not await self._try_auto_start_chrome():
+                raise
+            tabs = await self.list_tabs()
         target = None
         if self._target_id:
             target = next((t for t in tabs if t["id"] == self._target_id), None)
@@ -463,13 +585,16 @@ class BrowserDriver:
         await self._attach_target(target["id"], target["ws_url"])
         return target
 
-    async def new_tab(self, url: str = "about:blank") -> dict[str, Any]:
+    async def new_tab(self, url: str = "about:blank", *, wait_stable: bool = True) -> dict[str, Any]:
         target_url = normalize_url(url) if url and url != "about:blank" else "about:blank"
         created = await self._http_json(f"/json/new?{quote(target_url, safe='')}", method="PUT")
         tid = str(created.get("id") or "")
         ws_url = str(created.get("webSocketDebuggerUrl") or "")
         await self._attach_target(tid, ws_url)
-        await self.wait_until_stable()
+        if wait_stable:
+            await self.wait_until_stable()
+        else:
+            await self.wait_dom_content_loaded(timeout=4.0)
         return {"id": tid, "url": target_url}
 
     async def close_tab(self, index_or_id: str | int | None = None) -> str:
@@ -575,17 +700,289 @@ class BrowserDriver:
             return main_res
         return {"settled": False, "reason": "fallback"}
 
-    async def navigate(self, url: str) -> dict[str, Any]:
+    def consume_failed_requests(self) -> list[dict[str, Any]]:
+        if self._cdp is None or not hasattr(self._cdp, "consume_failed_requests"):
+            return []
+        return self._cdp.consume_failed_requests()
+
+    async def wait_dom_content_loaded(self, *, timeout: float = 5.0) -> bool:
+        """轻量导航等待：仅等待 document.readyState 达到 interactive/complete，不被慢资源拖垮。"""
+        deadline = time.monotonic() + max(0.3, float(timeout))
+        while time.monotonic() < deadline:
+            try:
+                state = await self.eval_js("document.readyState", timeout=1.5)
+                if state in ("interactive", "complete"):
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(0.08)
+        return False
+
+    async def wait_for(
+        self,
+        *,
+        selector: str = "",
+        text: str = "",
+        timeout: float = 5.0,
+    ) -> str:
+        """事件驱动元素/文本等待：目标选择器可见或页面出现指定文本时立刻放行。"""
+        sel = (selector or "").strip()
+        txt = (text or "").strip()
+        if not sel and not txt:
+            raise ValueError("wait_for 需要指定 selector 或 text")
+        deadline = time.monotonic() + max(0.3, min(float(timeout or 5.0), 15.0))
+        sel_json = json.dumps(sel)
+        txt_json = json.dumps(txt)
+        probe = f"""(function(sel, txt) {{
+          if (sel) {{
+            var el = document.querySelector(sel);
+            if (!el) return false;
+            var r = el.getBoundingClientRect();
+            var cs = window.getComputedStyle(el);
+            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.02) {{
+              return false;
+            }}
+            if (r.width < 1 || r.height < 1) return false;
+            return true;
+          }}
+          if (txt) {{
+            var bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+            return bodyText.indexOf(txt) !== -1;
+          }}
+          return false;
+        }})({sel_json}, {txt_json})"""
+        while time.monotonic() < deadline:
+            try:
+                if await self.eval_js(probe, timeout=2.0):
+                    return sel or txt
+            except Exception:
+                pass
+            await asyncio.sleep(0.1)
+        desc = f"selector={sel}" if sel else f"text={txt}"
+        raise BrowserActionError(f"等待超时（{timeout:.1f}s）：未出现 {desc}")
+
+    async def resolve_selector_point(self, selector: str) -> tuple[int, int, str]:
+        """按 CSS 选择器定位首个可见元素，自动滚动入视口并等待平滑滚动稳定后返回实时中心坐标。"""
+        sel = (selector or "").strip()
+        if not sel:
+            raise ValueError("CSS 选择器不能为空")
+        sel_json = json.dumps(sel)
+        res = await self.eval_js(
+            f"""(function(sel) {{
+              return new Promise(function(resolve) {{
+                var list = document.querySelectorAll(sel);
+                var target = null;
+                for (var i = 0; i < list.length; i++) {{
+                  var el = list[i];
+                  var cs = window.getComputedStyle(el);
+                  if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                  target = el;
+                  break;
+                }}
+                if (!target) {{ resolve({{ok: false}}); return; }}
+                try {{ target.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); }} catch(e) {{}}
+                var start = performance.now();
+                var prev = null;
+                function check() {{
+                  var r = target.getBoundingClientRect();
+                  var cx = Math.round((r.left + r.right) / 2);
+                  var cy = Math.round((r.top + r.bottom) / 2);
+                  if (r.width >= 2 && r.height >= 2 && prev && Math.abs(cx - prev.cx) <= 2 && Math.abs(cy - prev.cy) <= 2) {{
+                    var lbl = (target.getAttribute('aria-label') || target.innerText || target.getAttribute('placeholder') || target.tagName || '').replace(/\\s+/g, ' ').trim();
+                    resolve({{ok: true, cx: cx, cy: cy, label: lbl.slice(0, 30)}});
+                    return;
+                  }}
+                  if (performance.now() - start >= 450) {{
+                    if (r.width >= 2 && r.height >= 2) {{
+                      var lbl2 = (target.getAttribute('aria-label') || target.innerText || target.getAttribute('placeholder') || target.tagName || '').replace(/\\s+/g, ' ').trim();
+                      resolve({{ok: true, cx: cx, cy: cy, label: lbl2.slice(0, 30)}});
+                    }} else {{
+                      resolve({{ok: false}});
+                    }}
+                    return;
+                  }}
+                  prev = {{cx: cx, cy: cy}};
+                  setTimeout(check, 60);
+                }}
+                setTimeout(check, 40);
+              }});
+            }})({sel_json})""",
+            await_promise=True,
+            timeout=4.0,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise BrowserActionError(f"找不到可见元素: css:{sel}")
+        return int(res["cx"]), int(res["cy"]), str(res.get("label") or sel[:24])
+
+    async def resolve_dom_ref_point(self, ref_idx: int) -> tuple[int, int, str] | None:
+        """通过主帧缓存的活 DOM 引用 window.__yukiNodes[ref_idx] 实时重算稳定坐标，彻底防止页面自动滚动导致点歪。"""
+        res = await self.eval_js(
+            f"""(function(idx) {{
+              return new Promise(function(resolve) {{
+                var arr = window.__yukiNodes;
+                var el = arr && arr[idx];
+                if (!el || !el.isConnected) {{ resolve({{ok: false}}); return; }}
+                var cs = window.getComputedStyle(el);
+                if (!cs || cs.display === 'none' || cs.visibility === 'hidden') {{ resolve({{ok: false}}); return; }}
+                var start = performance.now();
+                var prev = null;
+                function finish(r) {{
+                  if (r.top < 0 || r.bottom > (window.innerHeight || 720) || r.left < 0 || r.right > (window.innerWidth || 1280)) {{
+                    try {{ el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); }} catch(e) {{}}
+                    r = el.getBoundingClientRect();
+                  }}
+                  if (r.width < 2 || r.height < 2) {{ resolve({{ok: false}}); return; }}
+                  var lbl = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.tagName || '').replace(/\\s+/g, ' ').trim();
+                  resolve({{
+                    ok: true,
+                    cx: Math.round((r.left + r.right) / 2),
+                    cy: Math.round((r.top + r.bottom) / 2),
+                    label: lbl.slice(0, 30)
+                  }});
+                }}
+                function check() {{
+                  var r = el.getBoundingClientRect();
+                  var cx = Math.round((r.left + r.right) / 2);
+                  var cy = Math.round((r.top + r.bottom) / 2);
+                  if (prev && Math.abs(cx - prev.cx) <= 2 && Math.abs(cy - prev.cy) <= 2) {{
+                    finish(r);
+                    return;
+                  }}
+                  if (performance.now() - start >= 450) {{
+                    finish(r);
+                    return;
+                  }}
+                  prev = {{cx: cx, cy: cy}};
+                  setTimeout(check, 60);
+                }}
+                setTimeout(check, 40);
+              }});
+            }})({int(ref_idx)})""",
+            await_promise=True,
+            timeout=3.5,
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            return None
+        return int(res["cx"]), int(res["cy"]), str(res.get("label") or "")
+
+    async def resolve_backend_node_point(self, backend_node_id: int) -> tuple[int, int, str]:
+        """将无障碍树节点的 backendDOMNodeId 滚动入视口，并等待平滑滚动稳定后解析为实时可点击坐标。"""
+        cdp = await self.ensure_connected()
+        try:
+            await cdp.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": int(backend_node_id)}, timeout=3.0)
+        except Exception:
+            pass
+        resolved = await cdp.call("DOM.resolveNode", {"backendNodeId": int(backend_node_id)}, timeout=3.0)
+        object_id = (resolved.get("object") or {}).get("objectId")
+        if not object_id:
+            raise BrowserActionError(f"元素节点已失效（backendNodeId={backend_node_id}），请重新查看页面")
+        fn_res = await cdp.call(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": object_id,
+                "awaitPromise": True,
+                "functionDeclaration": (
+                    "function() {"
+                    "  var self = this;"
+                    "  return new Promise(function(resolve) {"
+                    "    var start = performance.now();"
+                    "    var prev = null;"
+                    "    function finish(r) {"
+                    "      if (r.top < 0 || r.bottom > (window.innerHeight || 720) || r.left < 0 || r.right > (window.innerWidth || 1280)) {"
+                    "        if (self.scrollIntoView) { try { self.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'}); } catch(e) {} }"
+                    "        r = self.getBoundingClientRect();"
+                    "      }"
+                    "      var lbl = (self.getAttribute && (self.getAttribute('aria-label') || self.getAttribute('placeholder'))) || self.innerText || self.tagName || '';"
+                    "      resolve({w: r.width, h: r.height, cx: Math.round((r.left + r.right) / 2), cy: Math.round((r.top + r.bottom) / 2), label: String(lbl).replace(/\\s+/g, ' ').trim().slice(0, 30)});"
+                    "    }"
+                    "    function check() {"
+                    "      var r = self.getBoundingClientRect();"
+                    "      var cx = Math.round((r.left + r.right) / 2);"
+                    "      var cy = Math.round((r.top + r.bottom) / 2);"
+                    "      if (prev && Math.abs(cx - prev.cx) <= 2 && Math.abs(cy - prev.cy) <= 2) { finish(r); return; }"
+                    "      if (performance.now() - start >= 450) { finish(r); return; }"
+                    "      prev = {cx: cx, cy: cy};"
+                    "      setTimeout(check, 60);"
+                    "    }"
+                    "    setTimeout(check, 40);"
+                    "  });"
+                    "}"
+                ),
+                "returnByValue": True,
+            },
+            timeout=4.0,
+        )
+        val = (fn_res.get("result") or {}).get("value") or {}
+        if not isinstance(val, dict) or float(val.get("w") or 0) < 1 or float(val.get("h") or 0) < 1:
+            raise BrowserActionError(f"元素当前不可见或尺寸为 0（backendNodeId={backend_node_id}）")
+        return int(val["cx"]), int(val["cy"]), str(val.get("label") or "")
+
+    async def extract_structured(
+        self,
+        selector: str,
+        *,
+        attr: str = "text",
+        limit: int = 20,
+    ) -> list[str]:
+        """只读结构化批量提取：按 CSS 选择器提取文本/属性列表，省去翻页与整页灌注。"""
+        sel = (selector or "").strip()
+        if not sel:
+            raise ValueError("extract 需要指定 selector")
+        lim = max(1, min(int(limit or 20), 60))
+        attr_name = (attr or "text").strip().lower()
+        res = await self.eval_js(
+            f"""(function(sel, attr, lim) {{
+              var els = document.querySelectorAll(sel);
+              var out = [];
+              for (var i = 0; i < els.length && out.length < lim; i++) {{
+                var el = els[i];
+                var v = '';
+                if (attr === 'text' || attr === 'innertext') {{
+                  v = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                }} else if (attr === 'html') {{
+                  v = (el.innerHTML || '').slice(0, 300);
+                }} else if (attr === 'href') {{
+                  v = el.href || el.getAttribute('href') || '';
+                }} else if (attr === 'src') {{
+                  v = el.src || el.getAttribute('src') || '';
+                }} else if (attr === 'value') {{
+                  v = el.value != null ? String(el.value) : '';
+                }} else {{
+                  v = el.getAttribute(attr) || '';
+                }}
+                if (v) out.push(v.slice(0, 260));
+              }}
+              return out;
+            }})({json.dumps(sel)}, {json.dumps(attr_name)}, {lim})""",
+            timeout=4.0,
+        )
+        return [str(x) for x in res] if isinstance(res, list) else []
+
+    async def collect_ax_tree(self, *, max_depth: int = 8) -> list[dict[str, Any]]:
+        """通过 CDP 原生 Accessibility.getFullAXTree 拉取页面无障碍语义树（失败静默降级）。"""
+        cdp = await self.ensure_connected()
+        try:
+            res = await cdp.call("Accessibility.getFullAXTree", {"depth": int(max_depth)}, timeout=4.0)
+            nodes = res.get("nodes")
+            return nodes if isinstance(nodes, list) else []
+        except Exception as exc:
+            logger.debug(f"[BrowserDriver] Accessibility.getFullAXTree 跳过: {exc}")
+            return []
+
+    async def navigate(self, url: str, *, wait_stable: bool = True) -> dict[str, Any]:
         target_url = normalize_url(url)
         cdp = await self.ensure_connected()
         await self._bring_to_front(cdp)
         res = await cdp.call("Page.navigate", {"url": target_url}, timeout=15.0)
         if res.get("errorText"):
             raise BrowserActionError(f"页面加载失败: {res['errorText']} ({target_url})")
-        await asyncio.sleep(0.15)
-        return await self.wait_until_stable()
+        await asyncio.sleep(0.12)
+        if wait_stable:
+            return await self.wait_until_stable()
+        ok = await self.wait_dom_content_loaded(timeout=5.0)
+        return {"settled": ok, "reason": "domcontentloaded"}
 
-    async def go_back(self) -> bool:
+    async def go_back(self, *, wait_stable: bool = True) -> bool:
         cdp = await self.ensure_connected()
         hist = await cdp.call("Page.getNavigationHistory", timeout=5.0)
         idx = int(hist.get("currentIndex") or 0)
@@ -593,11 +990,14 @@ class BrowserDriver:
         if idx <= 0 or idx - 1 >= len(entries):
             return False
         await cdp.call("Page.navigateToHistoryEntry", {"entryId": entries[idx - 1]["id"]}, timeout=10.0)
-        await asyncio.sleep(0.15)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.12)
+        if wait_stable:
+            await self.wait_until_stable()
+        else:
+            await self.wait_dom_content_loaded(timeout=4.0)
         return True
 
-    async def go_forward(self) -> bool:
+    async def go_forward(self, *, wait_stable: bool = True) -> bool:
         cdp = await self.ensure_connected()
         hist = await cdp.call("Page.getNavigationHistory", timeout=5.0)
         idx = int(hist.get("currentIndex") or 0)
@@ -605,15 +1005,21 @@ class BrowserDriver:
         if idx + 1 >= len(entries):
             return False
         await cdp.call("Page.navigateToHistoryEntry", {"entryId": entries[idx + 1]["id"]}, timeout=10.0)
-        await asyncio.sleep(0.15)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.12)
+        if wait_stable:
+            await self.wait_until_stable()
+        else:
+            await self.wait_dom_content_loaded(timeout=4.0)
         return True
 
-    async def reload(self) -> None:
+    async def reload(self, *, wait_stable: bool = True) -> None:
         cdp = await self.ensure_connected()
         await cdp.call("Page.reload", {"ignoreCache": False}, timeout=10.0)
-        await asyncio.sleep(0.15)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.12)
+        if wait_stable:
+            await self.wait_until_stable()
+        else:
+            await self.wait_dom_content_loaded(timeout=4.0)
 
     async def _dispatch_mouse_click(
         self,
@@ -670,7 +1076,16 @@ class BrowserDriver:
             logger.debug(f"[BrowserDriver] 检测新标签页失败: {exc}")
         return False
 
-    async def click_at(self, x: float, y: float, *, button: str = "left", click_count: int = 1) -> None:
+    async def click_at(
+        self,
+        x: float,
+        y: float,
+        *,
+        button: str = "left",
+        click_count: int = 1,
+        wait_stable: bool = True,
+    ) -> bool:
+        """派发点击；返回是否触发了主帧导航或新开标签页。"""
         cdp = await self.ensure_connected()
         before_nav = cdp._nav_seq
         before_ids: set[str] = set()
@@ -684,16 +1099,20 @@ class BrowserDriver:
         except Exception:
             pass
         await self._dispatch_mouse_click(cdp, float(x), float(y), button=button, click_count=click_count)
-        await asyncio.sleep(0.2 if cdp._nav_seq != before_nav else 0.15)
-        await self._maybe_follow_new_tab(cdp, before_ids)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.18 if cdp._nav_seq != before_nav else 0.1)
+        opened_tab = await self._maybe_follow_new_tab(cdp, before_ids)
+        navigated = opened_tab or (cdp._nav_seq != before_nav)
+        if wait_stable:
+            await self.wait_until_stable()
+        return navigated
 
-    async def hover_at(self, x: float, y: float) -> None:
+    async def hover_at(self, x: float, y: float, *, wait_stable: bool = True) -> None:
         cdp = await self.ensure_connected()
         await self._bring_to_front(cdp)
         await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": float(x), "y": float(y)}, timeout=3.0)
-        await asyncio.sleep(0.15)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.1)
+        if wait_stable:
+            await self.wait_until_stable()
 
     async def input_text(
         self,
@@ -702,11 +1121,12 @@ class BrowserDriver:
         x: float | None = None,
         y: float | None = None,
         clear: bool = False,
+        wait_stable: bool = True,
     ) -> None:
         cdp = await self.ensure_connected()
         if x is not None and y is not None:
             await self._dispatch_mouse_click(cdp, float(x), float(y), button="left", click_count=1)
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.06)
         if clear:
             await cdp.call(
                 "Input.dispatchKeyEvent",
@@ -728,13 +1148,14 @@ class BrowserDriver:
                 {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8},
                 timeout=5.0,
             )
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.04)
 
         await cdp.call("Input.insertText", {"text": str(text)}, timeout=8.0)
-        await asyncio.sleep(0.12)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.08)
+        if wait_stable:
+            await self.wait_until_stable()
 
-    async def press_key(self, key_name: str) -> None:
+    async def press_key(self, key_name: str, *, wait_stable: bool = True) -> None:
         cdp = await self.ensure_connected()
         raw = (key_name or "").strip()
         if not raw:
@@ -764,8 +1185,9 @@ class BrowserDriver:
         else:
             await cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": raw}, timeout=5.0)
             await cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": raw}, timeout=5.0)
-        await asyncio.sleep(0.12)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.08)
+        if wait_stable:
+            await self.wait_until_stable()
 
     async def scroll(
         self,
@@ -774,6 +1196,7 @@ class BrowserDriver:
         x: float | None = None,
         y: float | None = None,
         amount: int | None = None,
+        wait_stable: bool = True,
     ) -> None:
         cdp = await self.ensure_connected()
         metrics = await self.eval_js(
@@ -826,8 +1249,9 @@ class BrowserDriver:
                 }})({cx}, {cy}, {dx}, {dy})""",
                 timeout=3.0,
             )
-        await asyncio.sleep(0.18)
-        await self.wait_until_stable()
+        await asyncio.sleep(0.12)
+        if wait_stable:
+            await self.wait_until_stable()
 
     async def capture_screenshot(self) -> bytes:
         cdp = await self.ensure_connected()

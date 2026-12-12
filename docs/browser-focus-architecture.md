@@ -1,17 +1,25 @@
 # 浏览器聚焦模式架构设计（Browser Focus Architecture）
 
-> 状态：已落地实现并通过宿主机 Chrome 155 + DeepSeek 备选路线实测（2026-11-18）。
+> 状态：已落地实现并完成 v2 重构（声明式操作链 + 原生 CDP 无障碍树 HUD + 4 种定位 + 诊断头，2026-11-27）。
 > 前置阅读：[focus-mode-paradigm.md](file:///home/asumi/Yuki/docs/focus-mode-paradigm.md)、[focus-mode-architecture.md](file:///home/asumi/Yuki/docs/focus-mode-architecture.md)。
 
 ---
 
 ## 一、设计目标与核心策略
 
-浏览器聚焦模式（`browser` 域）使 Yuki 能在群聊/私聊流内直接操控宿主机的 Chrome 浏览器，保留机主既有登录态，并通过**主视觉文本 + Top 24 降序控件树 + 按需 720p 无模糊截图**实现低 Token、高精度的网页交互：
+浏览器聚焦模式（`browser` 域）使 Yuki 能在群聊/私聊流内直接操控宿主机的 Chrome 浏览器，保留机主既有登录态，并通过**声明式操作链（`steps`）+ 双模 HUD（Top 24 主视觉树 + 原生 CDP 无障碍树）+ 诊断头 + 按需 720p 无模糊截图**实现极速、低 Token、高精度的网页交互：
 
 1. **宿主 Chrome 登录态复用与常驻**：
    - 容器以 `--network host` 运行，通过纯异步 CDP（`http://127.0.0.1:9222` + WebSocket）直连宿主机 Chrome，零新增镜像依赖。
-   - [start_yuki_chrome.sh](file:///home/asumi/Yuki/scripts/start_yuki_chrome.sh) 默认在 `~/.cache/yuki-chrome-profile` 软链用户 `~/.config/google-chrome` 的 `Default` 与 `Local State`（绕开 Chrome 136+/155 禁止对默认目录直接开启调试端口的限制，零拷贝保留全部登录 Cookie），并优先使用 `systemd-run --user` 拉起常驻 `yuki-chrome.service`，绝不强制杀掉既有 Chrome 进程。
+   - 用户级 systemd 常驻服务 `~/.config/systemd/user/yuki-chrome.service`（与 [start_yuki_chrome.sh](file:///home/asumi/Yuki/scripts/start_yuki_chrome.sh) 一致）在 `~/.cache/yuki-chrome-profile` 软链用户 `~/.config/google-chrome` 的 `Default` 与 `Local State`（绕开 Chrome 136+/155 禁止对默认目录直接开启调试端口的限制，零拷贝保留全部登录 Cookie），绝不强制杀掉既有 Chrome 进程。
+2. **声明式操作链批量执行（`steps`）与事件驱动等待**：
+   - `browser_action(steps=[...])` 支持单次最多 15 步顺序执行（`open / wait_for / click / input / press / scroll / extract / switch_tab / new_tab / close_tab` 等）。
+   - 中间步传 `wait_stable=False`（`open` 仅等 `DOMContentLoaded`，交互动作跳过重等待、全帧探针与截图），只在链尾统一采集一次页面快照；中途失败时立即中断（Fail-Fast）并带回当前现场快照与失败原因，便于一轮自愈。
+   - 支持 `wait_for(selector|text)` 元素/文本就绪即放行，以及 `extract(selector, attr, limit)` 只读结构化批量抓取。
+3. **双模感知 HUD 与 4 种目标定位**：
+   - 保留现有 Top 24 主视觉控件树（`#1..#24` + Main/Bar 配额 + 弹窗置顶 + 跨域 OOPIF 穿透）与 `[页面文本]`；同时接入 CDP 原生 `Accessibility.getFullAXTree` 剪枝输出紧凑缩进 `[无障碍结构树]` 并分配临时语义句柄 `[e1] [e2] ...`（绑定 `backendDOMNodeId`）。
+   - `target` 统一支持 4 种定位：`#编号`（主视觉控件）、`e编号`/`ref=eN`（无障碍节点自动滚动定位）、`css:选择器`（跨跳页可用）与 `"x,y"` 像素坐标。
+   - 每次快照顶部内联诊断头：多标签时附 `[标签页]`，捕获到 HTTP ≥ 400 或加载失败时附 `[失败网络请求]`。
 2. **前台置前、自动跟页与滚轮兜底**：
    - 每次附着、导航、点击或悬停前执行 `_bring_to_front()`（`/json/activate/{id}` + `Page.bringToFront`），防止 Chrome 节流后台标签页 compositor 导致 `Input.dispatchMouseEvent` 超时。
    - 点击 `target="_blank"` 链接新开标签页时，`click_at()` 自动检测 `openerId` 并跟随切换到新标签页。

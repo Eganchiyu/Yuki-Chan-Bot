@@ -262,12 +262,6 @@ class TimingConfig:
     tool_call_delay_seconds: float = config_field(
         1.2, comment="工具调用前等待时间（秒），用于降低连续工具调用的机械感", section="timing"
     )
-    sentence_split_enabled: bool = config_field(
-        True, comment="长回复智能语义断句（逐条气泡发送）开关", section="timing"
-    )
-    sentence_split_min_length: int = config_field(
-        18, comment="触发语义断句的最小文本长度", section="timing"
-    )
     request_timeout: RequestTimeoutConfig = config_field_factory(
         RequestTimeoutConfig, comment="请求超时配置", section="timing"
     )
@@ -536,8 +530,6 @@ _LEGACY_ALIASES: dict[str, tuple[str, ...]] = {
     "STYLE_MIN_SIMILARITY": ("rag", "style_min_similarity"),
     "STYLE_DEDUP_SIMILARITY": ("rag", "style_dedup_similarity"),
     "DEBOUNCE_TIME": ("timing", "debounce_time"),
-    "SENTENCE_SPLIT_ENABLED": ("timing", "sentence_split_enabled"),
-    "SENTENCE_SPLIT_MIN_LENGTH": ("timing", "sentence_split_min_length"),
     "MAX_MESSAGE_LENGTH": ("max_message_length",),
     "MAX_CONCURRENT_MEME": ("max_concurrent_meme",),
     "DEBUG": ("debug",),

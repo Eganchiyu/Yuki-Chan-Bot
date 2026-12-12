@@ -8,9 +8,9 @@ USER_CHROME_DIR="$HOME/.config/google-chrome"
 DEFAULT_WRAPPER_DIR="$HOME/.cache/yuki-chrome-profile"
 PROFILE_DIR="${YUKI_CHROME_PROFILE:-}"
 
-if curl -fsS "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then
+if curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then
   echo "[OK] Chrome CDP 已在 127.0.0.1:${PORT} 就绪："
-  curl -fsS "http://127.0.0.1:${PORT}/json/version"
+  curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/json/version"
   exit 0
 fi
 
@@ -41,28 +41,40 @@ if [[ -z "$PROFILE_DIR" ]]; then
 fi
 
 echo "[INFO] 正在启动 Chrome (port=${PORT}, user-data-dir=${PROFILE_DIR})..."
-if command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
+if [[ "$PORT" == "9222" && "$PROFILE_DIR" == "$DEFAULT_WRAPPER_DIR" ]] \
+  && systemctl --user list-unit-files yuki-chrome.service >/dev/null 2>&1 \
+  && systemctl --user cat yuki-chrome.service >/dev/null 2>&1; then
+  systemctl --user reset-failed yuki-chrome.service >/dev/null 2>&1 || true
+  systemctl --user start yuki-chrome.service
+elif command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
   systemctl --user reset-failed yuki-chrome >/dev/null 2>&1 || true
   systemd-run --user --unit=yuki-chrome \
     --description="Yuki Browser Focus Chrome CDP (${PORT})" \
     --setenv=DISPLAY="${DISPLAY:-:0}" \
+    -p CPUQuota=300% -p MemoryHigh=2500M -p MemoryMax=3500M -p TasksMax=256 -p Nice=5 \
     --collect \
     "$CHROME_BIN" \
     --remote-debugging-port="${PORT}" \
     --remote-allow-origins="*" \
     --user-data-dir="${PROFILE_DIR}" \
-    --no-first-run >/dev/null
+    --no-first-run \
+    --no-default-browser-check \
+    --process-per-site \
+    --disable-background-networking >/dev/null
 else
   nohup "$CHROME_BIN" \
     --remote-debugging-port="${PORT}" \
     --remote-allow-origins="*" \
     --user-data-dir="${PROFILE_DIR}" \
     --no-first-run \
+    --no-default-browser-check \
+    --process-per-site \
+    --disable-background-networking \
     >/tmp/yuki-chrome.log 2>&1 &
 fi
 
 for _ in $(seq 1 20); do
-  if curl -fsS "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then
+  if curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then
     echo "[OK] Chrome CDP 已就绪: http://127.0.0.1:${PORT}"
     exit 0
   fi

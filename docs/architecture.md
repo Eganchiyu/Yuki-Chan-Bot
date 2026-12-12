@@ -116,7 +116,8 @@ Yuki 是基于 NapCat（OneBot 11 正向 WebSocket）的 QQ AI 助手。线上�
 ├── skills/                      # 小女仆可复用的 Python 技能 (<name>.py + <name>.md)
 ├── tests/                       # 11 个全离线 pytest 测试文件 (详见 tests/README.md)
 ├── _archive/                    # 已下线/归档模块与复原手册 (Live2D、旧内置女仆循环、NCM、聚焦模式等)
-└── memo/Log.md                  # 持续追加的开发日志
+├── memo/Log.md                  # 当前活跃周开发日志与历史索引
+└── memo/archive/                # 按自然周归档的历史开发日志
 ```
 
 ---

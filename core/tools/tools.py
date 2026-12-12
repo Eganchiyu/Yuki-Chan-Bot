@@ -572,9 +572,10 @@ TOOL_SPECS = [
     ToolSpec(
         name="browser_action",
         description=(
-            "在浏览器聚焦模式下查看或操控网页（自动等待页面加载与元素稳定后再抽取控件树）。"
-            "返回去重后的 [页面文本] 与按重要程度降序编好号的 Top 24 主视觉控件（大控件优先，含按比例保留的 [Bar] 控件）。"
-            "控件明确时默认跳过截图以省流提速；控件不明确时自动附 720p 大号红框图，你也可随时传 screenshot=\"high\" 或 action=\"screenshot\" 自己看图。"
+            "在浏览器聚焦模式下查看或操控网页，支持单步动作与 steps 声明式操作链批量执行（强烈推荐把确定性的连贯操作如 open->wait_for->input->press->extract 合并进 steps 一次执行，中间步跳过截图和重等待，提速 3 倍）。"
+            "返回去重后的 [页面文本]、Top 24 主视觉控件（#1..#24）、原生 [无障碍结构树]（e1/e2...）以及 [标签页]/[失败网络请求] 诊断头。"
+            "target 支持 4 种定位：#编号（主视觉控件）、e编号（无障碍语义句柄）、css:选择器（跨跳页可用）或坐标 \"x,y\"。"
+            "控件明确时默认跳过截图以省流提速；控件不明确时自动附 720p 大号红框图，也可随时传 screenshot=\"high\" 或 action=\"screenshot\" 看高清图。"
             "全程保持 Yuki 可爱灵巧的语气与自主判断，不要写成机械的流水账汇报。"
         ),
         parameters={
@@ -583,18 +584,35 @@ TOOL_SPECS = [
                 "action": {
                     "type": "string",
                     "enum": [
-                        "inspect", "open", "click", "double_click", "hover",
+                        "inspect", "batch", "open", "click", "double_click", "hover",
                         "input", "press", "scroll", "back", "forward", "reload",
-                        "wait", "tabs", "switch_tab", "new_tab", "close_tab", "screenshot",
+                        "wait", "wait_for", "extract", "tabs", "switch_tab", "new_tab", "close_tab", "screenshot",
                     ],
-                    "description": "动作类型，默认 inspect；screenshot 会强制拉取一张高清标注图",
+                    "description": "动作类型，默认 inspect；传 steps 时自动进入 batch 批量模式；screenshot 会强制拉取高清标注图",
                     "default": "inspect",
+                },
+                "steps": {
+                    "type": "array",
+                    "description": (
+                        "声明式操作链（最多 15 步），顺序执行且只在链尾采集一次快照。每步对象支持 action 及对应参数（交互步间默认自动间隔 0.25s 防连点错位，单步可传 delay 覆盖），"
+                        "例如 [{\"action\":\"open\",\"url\":\"https://...\"},{\"action\":\"wait_for\",\"selector\":\"input[name=q]\"},"
+                        "{\"action\":\"input\",\"target\":\"css:input[name=q]\",\"text\":\"关键词\"},{\"action\":\"press\",\"key\":\"Enter\"},"
+                        "{\"action\":\"extract\",\"selector\":\"h2\",\"as\":\"headings\",\"limit\":10}]"
+                    ),
+                    "items": {"type": "object"},
+                },
+                "step_delay": {
+                    "type": "number",
+                    "description": "操作链中相邻交互步骤之间的默认缓冲时延（秒，默认 0.25，范围 0~3.0），防止连续快速操作点空或吞键",
+                    "default": 0.25,
                 },
                 "target": {
                     "type": "string",
-                    "description": "控件编号（如 1 或 #1）或视口坐标 \"x,y\"；switch_tab 时填标签页编号或标题关键词",
+                    "description": "控件定位：#编号（如 #1）、无障碍句柄（如 e3）、CSS 选择器（如 css:#searchInput）或坐标 \"x,y\"；switch_tab 时填标签页编号或标题关键词",
                 },
-                "text": {"type": "string", "description": "input 时要输入的文字（支持中文）"},
+                "selector": {"type": "string", "description": "wait_for / extract 时的 CSS 选择器"},
+                "extract_attr": {"type": "string", "description": "extract 提取属性：text（默认）/ href / src / value / html 或任意属性名", "default": "text"},
+                "text": {"type": "string", "description": "input 时要输入的文字（支持中文），或 wait_for 等待出现的文本"},
                 "url": {"type": "string", "description": "open / new_tab 时要打开的 URL"},
                 "key": {"type": "string", "description": "press 时要按的键名，如 Enter / Escape / Tab / Space / ArrowDown"},
                 "direction": {"type": "string", "description": "scroll 方向：up / down / left / right，默认 down"},
@@ -605,7 +623,9 @@ TOOL_SPECS = [
                     "default": "auto",
                 },
                 "clear": {"type": "boolean", "description": "input 前是否先全选清空输入框，默认 false", "default": False},
-                "seconds": {"type": "number", "description": "wait 的秒数"},
+                "seconds": {"type": "number", "description": "wait / wait_for 的秒数"},
+                "observation": {"type": "string", "description": "可选：记下上一步看到的关键事实或异常，防长对话压缩丢失"},
+                "intention": {"type": "string", "description": "可选：记下这一步或这条操作链的目标"},
                 "note": {"type": "string", "description": "顺手记一句这步在看什么或发现了什么"},
                 "remember": {"type": "boolean", "description": "是否记入操作过程，默认 true", "default": True},
             },

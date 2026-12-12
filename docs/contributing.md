@@ -17,7 +17,7 @@
    - **数据优先**：`yuki_memory/`、`data/`、`memory/` 是不可再生资产，**严禁删除、清空、覆盖或重建**。
    - **人格硬禁区**：未经机主本人明确要求，任何自动/半自动流程不得修改 `core/prompts.py` 中的人格设定与 `configs/config.yaml`。
 4. **开发日志**：
-   - 每次完成有效开发或排障后，在 `/home/asumi/Yuki/memo/Log.md` 末尾追加简短记录（做了什么、验证结果、当前状态）。
+   - 每次完成有效开发或排障后，在 `/home/asumi/Yuki/memo/Log.md` 末尾追加简短记录（做了什么、验证结果、当前状态）；历史记录按自然周归档在 `memo/archive/`，并在 `memo/Log.md` 顶部索引表登记。
 
 ---
 

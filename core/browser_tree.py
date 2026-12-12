@@ -247,8 +247,9 @@ VIEWPORT_PROBE_JS = r"""(function() {
     return st;
   }
 
-  // 1. 收集可交互控件
+  // 1. 收集可交互控件（并记录活 DOM 引用 window.__yukiNodes，防止页面自动滚动后坐标漂移）
   var rawInteractive = [];
+  window.__yukiNodes = [];
   var allEls = document.querySelectorAll('a, button, input, textarea, select, [role], [onclick], [tabindex], [contenteditable], div, span, li, label');
   var visited = new Set();
   for (var idx = 0; idx < allEls.length; idx++) {
@@ -277,6 +278,8 @@ VIEWPORT_PROBE_JS = r"""(function() {
     var hasGraphic = !!el.querySelector('svg, img, i');
     var href = el.tagName === 'A' ? (el.getAttribute('href') || '') : '';
 
+    var refIdx = window.__yukiNodes.length;
+    window.__yukiNodes.push(el);
     rawInteractive.push({
       kind: kind,
       tag: el.tagName.toLowerCase(),
@@ -288,7 +291,8 @@ VIEWPORT_PROBE_JS = r"""(function() {
       area: Math.round((vbox[2] - vbox[0]) * (vbox[3] - vbox[1])),
       is_primary: isPrimary,
       has_graphic: hasGraphic,
-      href: href.slice(0, 120)
+      href: href.slice(0, 120),
+      dom_ref_idx: refIdx
     });
   }
 
@@ -574,6 +578,8 @@ def build_browser_tree(
                 "is_primary": bool(c.get("is_primary")),
                 "has_graphic": bool(c.get("has_graphic")),
                 "href": str(c.get("href") or ""),
+                "is_root": is_root,
+                "dom_ref_idx": c.get("dom_ref_idx"),
             }
             item["score"] = _score_control(item, vw, vh)
             merged_controls.append(item)
@@ -654,8 +660,152 @@ def assess_visual_clarity(tree: dict[str, Any], *, is_entry: bool = False) -> tu
     return True, "clear"
 
 
+_AX_INTERACTIVE_ROLES = frozenset({
+    "link", "button", "textbox", "searchbox", "combobox", "checkbox", "radio",
+    "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
+    "slider", "spinbutton", "treeitem",
+})
+_AX_STRUCTURAL_ROLES = frozenset({
+    "banner", "navigation", "main", "dialog", "alertdialog", "search", "form",
+    "heading", "complementary", "contentinfo", "article", "region", "table",
+})
+_AX_SKIP_ROLES = frozenset({"none", "presentation", "InlineTextBox", "LineBreak", "LayoutTable", "LayoutTableRow", "LayoutTableCell"})
+
+
+def _ax_val(obj: Any) -> str:
+    if isinstance(obj, dict):
+        v = obj.get("value")
+        return clean_label(str(v)) if v is not None else ""
+    return clean_label(str(obj)) if obj is not None else ""
+
+
+def build_ax_snapshot(
+    raw_nodes: list[dict[str, Any]],
+    *,
+    max_chars: int = 2400,
+    max_refs: int = 80,
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """将 CDP Accessibility.getFullAXTree 原始节点压缩为紧凑缩进无障碍树与 [eN] 语义句柄表。"""
+    if not raw_nodes:
+        return [], {}
+
+    by_id: dict[str, dict[str, Any]] = {}
+    root_ids: list[str] = []
+    child_seen: set[str] = set()
+    for n in raw_nodes:
+        nid = str(n.get("nodeId") or "")
+        if not nid:
+            continue
+        by_id[nid] = n
+        for cid in n.get("childIds") or []:
+            child_seen.add(str(cid))
+    for n in raw_nodes:
+        nid = str(n.get("nodeId") or "")
+        if nid and nid not in child_seen:
+            root_ids.append(nid)
+    if not root_ids and raw_nodes:
+        first_id = str(raw_nodes[0].get("nodeId") or "")
+        if first_id:
+            root_ids.append(first_id)
+
+    lines: list[str] = []
+    ref_map: dict[str, dict[str, Any]] = {}
+    total_chars = 0
+    ref_seq = 0
+    truncated = False
+    visited: set[str] = set()
+
+    def _walk(nid: str, depth: int) -> None:
+        nonlocal total_chars, ref_seq, truncated
+        if truncated or nid in visited or depth > 12:
+            return
+        visited.add(nid)
+        node = by_id.get(nid)
+        if not node:
+            return
+        children = [str(c) for c in (node.get("childIds") or [])]
+
+        role = _ax_val(node.get("role"))
+        name = _ax_val(node.get("name"))
+        if node.get("ignored") or role in _AX_SKIP_ROLES:
+            for c in children:
+                _walk(c, depth)
+            return
+
+        role_low = role.lower()
+        backend_id = node.get("backendDOMNodeId")
+        is_interactive = role_low in _AX_INTERACTIVE_ROLES and backend_id is not None
+        is_structural = role_low in _AX_STRUCTURAL_ROLES
+        is_text = role == "StaticText"
+
+        # 折叠纯容器节点（generic / RootWebArea / list / listitem 等无文本壳层）
+        if not is_interactive and not is_structural and not is_text:
+            for c in children:
+                _walk(c, depth)
+            return
+
+        if is_text and (not name or len(name) < 2):
+            return
+        if is_structural and not name and not children:
+            return
+
+        indent = "  " * min(depth, 6)
+        bits: list[str] = []
+        if is_interactive and ref_seq < max_refs:
+            ref_seq += 1
+            ref_id = f"e{ref_seq}"
+            ref_map[ref_id] = {
+                "backend_node_id": int(backend_id),
+                "role": role_low,
+                "name": name[:80],
+            }
+            bits.append(f"[{ref_id}]")
+
+        # 提取少量高价值属性（value / disabled / checked / level）
+        props = {str(p.get("name") or ""): p.get("value") for p in (node.get("properties") or []) if isinstance(p, dict)}
+        if role_low == "heading":
+            lvl = (props.get("level") or {}).get("value") if isinstance(props.get("level"), dict) else None
+            role_disp = f"h{lvl}" if lvl else "heading"
+        elif is_text:
+            role_disp = "text"
+        else:
+            role_disp = role_low
+
+        val_str = _ax_val(node.get("value"))
+        if val_str and val_str != name:
+            bits.append(f"val={val_str[:32]}")
+        if isinstance(props.get("disabled"), dict) and props["disabled"].get("value") is True:
+            bits.append("disabled")
+        if isinstance(props.get("checked"), dict) and props["checked"].get("value") == "true":
+            bits.append("checked")
+
+        name_part = f' "{name[:70]}"' if name else ""
+        extra_part = (" " + " ".join(bits)) if bits else ""
+        line = f"{indent}- {role_disp}{name_part}{extra_part}"
+
+        if total_chars + len(line) + 1 > max_chars:
+            truncated = True
+            return
+        lines.append(line)
+        total_chars += len(line) + 1
+
+        # 已有完整 name 的交互控件不再重复展开内部纯 StaticText 子节点，大幅省 Token
+        if is_interactive and name:
+            return
+        for c in children:
+            _walk(c, depth + 1)
+
+    for rid in root_ids:
+        _walk(rid, 0)
+        if truncated:
+            break
+    if truncated:
+        lines.append("  ...（无障碍树已按上下文预算截断）")
+    return lines, ref_map
+
+
 def format_browser_tree(tree: dict[str, Any]) -> str:
-    """把控件树与页面文本渲染成紧凑、可读的提示文本。"""
+    """把控件树、页面文本、诊断头与无障碍结构树渲染成紧凑、可读的提示文本。"""
     vw, vh = tree.get("size") or (1280, 720)
     title = tree.get("title") or "未命名页面"
     url = tree.get("url") or ""
@@ -670,6 +820,23 @@ def format_browser_tree(tree: dict[str, Any]) -> str:
 
     header = f"[网页] {title} | {url} | 视口 {vw}x{vh} | {scroll_str}"
     parts = [header]
+
+    tabs = tree.get("tabs") or []
+    if len(tabs) > 1:
+        tab_lines = [
+            f"- [#{t.get('index')}] {'*当前* ' if t.get('active') else ''}{(t.get('title') or '无标题')[:40]} ({str(t.get('url') or '')[:80]})"
+            for t in tabs[:10]
+        ]
+        parts.append("[标签页]\n" + "\n".join(tab_lines))
+
+    failed_reqs = tree.get("failed_requests") or []
+    if failed_reqs:
+        req_lines = [
+            f"- {r.get('method', 'GET')} {str(r.get('url') or '')[:120]} -> "
+            + (f"HTTP {r['status']} {r.get('reason', '')}".strip() if r.get("status") else str(r.get("reason") or "failed"))
+            for r in failed_reqs[-6:]
+        ]
+        parts.append("[失败网络请求]\n" + "\n".join(req_lines))
 
     text_lines = tree.get("text_lines") or []
     if text_lines:
@@ -699,6 +866,11 @@ def format_browser_tree(tree: dict[str, Any]) -> str:
             parts.append(
                 f"[#{item['index']}] {region_tag}[{item['kind']}] {label}{extra} @({item['cx']},{item['cy']})"
             )
+
+    ax_lines = tree.get("ax_lines") or []
+    if ax_lines:
+        parts.append("[无障碍结构树（可用 e1/e2... 或 css:选择器 直接定位）]\n" + "\n".join(ax_lines))
+
     return "\n".join(parts)
 
 

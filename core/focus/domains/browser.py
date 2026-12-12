@@ -2,6 +2,7 @@
 """浏览器聚焦域声明与入口/退出工具实现。"""
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -11,6 +12,7 @@ from core.focus.domain import BASE_KEEP_TOOLS, FocusDomain
 from core.focus.manager import focus_manager, register_domain
 from core.focus.tools import make_focus_finish_handler
 from core.toolchain import ToolResult
+from utils.background_tasks import spawn_background_task
 from utils.logger import get_logger
 
 logger = get_logger("tools")
@@ -24,6 +26,28 @@ def _browser_stub(payload: dict) -> str:
         step_str = f" ({' / '.join(str(s) for s in steps[:3])})" if steps else ""
         return f"browser_action {action}{step_str}"
     return str(payload.get("content") or "").replace("\n", " ")
+
+async def _release_browser_session() -> None:
+    async with BROWSER_LOCK:
+        # 再次确认当前已无任何会话处于浏览器聚焦模式
+        if any(s.domain == BROWSER.name for s in focus_manager._states.values()):
+            return
+        await driver.close_session(stop_chrome_if_owned=True)
+
+
+def _on_browser_exit(chat_id: str, summary: str, reason: str) -> None:
+    """退出浏览器聚焦模式（主动结束 / 闲置超时 / 切域）时断开 CDP，并自动关停按需拉起的 Chrome。"""
+    if any(s.domain == BROWSER.name for s in focus_manager._states.values()):
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    spawn_background_task(
+        _release_browser_session(),
+        name=f"browser_auto_stop:{chat_id}:{reason}",
+    )
+
 
 BROWSER = FocusDomain(
     name="browser",
@@ -42,6 +66,7 @@ BROWSER = FocusDomain(
     default_fallback="已完成浏览器浏览与操作。",
     empty_trace_fallback="已打开浏览器查看了页面内容。",
     stub=_browser_stub,
+    on_exit=_on_browser_exit,
 )
 
 register_domain(BROWSER)
@@ -50,8 +75,11 @@ _YUKI_BROWSER_GUIDE = (
     "【已进入浏览器聚焦模式】已展开 browser_action / browser_finish，并收起其他无关日常工具。\n"
     "- 保持你自己的样子：像 Yuki 平常坐在电脑前自己逛网页那样灵巧、带点好奇心和主见去操作与判断，"
     "决定要看什么、点哪个按钮、什么时候顺手吐槽或发给主人/群友看；千万不要用客服腔、AI腔或机械流水账汇报每一步。\n"
-    "- 页面阅读法：下面给的是「[页面文本]」和按常用/显眼程度**降序编好号**的 Top 24 主视觉控件（`#1` 最关键，含少量 `[Bar]` 栏位重要按钮）。\n"
-    "- 截图按需省流量：首屏会附一张 720p 大号红框标注图；后续控件明确时会自动跳过截图，只靠交互树+文本就能飞快操作；"
+    "- 批量操作链提速：连贯动作（如打开→等待元素→输入→回车→批量提取）请优先放进 `browser_action(steps=[...])` 一次性执行，"
+    "中间步骤不截屏也不空等，只在链尾或失败处返回一次最新快照！\n"
+    "- 双模页面阅读法：返回包含 `[页面文本]`、降序 Top 24 主视觉控件（`#1..#24`）、原生 `[无障碍结构树]`（`e1/e2...`）以及 `[标签页]`/`[失败网络请求]` 诊断头；"
+    "点击/输入可用 `#编号`、`e编号`、`css:选择器` 或 `x,y` 坐标；抓列表信息可直接用 `extract`。\n"
+    "- 截图按需省流量：首屏会附一张 720p 大号红框标注图；后续控件明确时会自动跳过截图，只靠交互树+无障碍树就能飞快操作；"
     "一旦你觉得画面看不准或想亲眼看一眼图，随时传 `screenshot=\"high\"` 或 `action=\"screenshot\"` 自己叫图！\n"
     "- 逛完/办完事请调 `browser_finish(summary=\"...\")` 收起浏览器，再用平时聊天口吻自然说出你的发现或感想。"
 )
@@ -88,6 +116,7 @@ async def browser_start_tool(context: Any, goal: str = "", url: str = "") -> Too
             _LAST_BROWSER_TREES[cid] = tree
     except BrowserUnavailableError as exc:
         focus_manager.abort(cid, BROWSER.name)
+        await _release_browser_session()
         return ToolResult(
             success=False,
             content=str(exc),
@@ -97,6 +126,7 @@ async def browser_start_tool(context: Any, goal: str = "", url: str = "") -> Too
         )
     except Exception as exc:
         focus_manager.abort(cid, BROWSER.name)
+        await _release_browser_session()
         logger.warning(f"[BrowserFocus] 启动失败: {exc}")
         return ToolResult(
             success=False,

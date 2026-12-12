@@ -1,0 +1,27 @@
+[Unit]
+Description=Yuki Browser Focus Chrome CDP (127.0.0.1:9222)
+After=graphical-session.target network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/asumi/Yuki
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/asumi/.Xauthority
+# 等待 X11 会话就绪（最多 20s），避免登录初期 Missing X server 连续失败；初始化 Profile 软链并清理残留临时文件
+ExecStartPre=/usr/bin/bash -c 'for _ in $(seq 1 40); do [ -S /tmp/.X11-unix/X0 ] && [ -r /home/asumi/.Xauthority ] && break; sleep 0.5; done; mkdir -p /home/asumi/.cache/yuki-chrome-profile; rm -f /home/asumi/.cache/yuki-chrome-profile/".com.google.Chrome.Local State."* 2>/dev/null || true; if [ -d /home/asumi/.config/google-chrome/Default ] && [ ! -e /home/asumi/.cache/yuki-chrome-profile/Default ]; then ln -sfn /home/asumi/.config/google-chrome/Default /home/asumi/.cache/yuki-chrome-profile/Default; fi; if [ -f "/home/asumi/.config/google-chrome/Local State" ] && [ ! -e "/home/asumi/.cache/yuki-chrome-profile/Local State" ]; then ln -sfn "/home/asumi/.config/google-chrome/Local State" "/home/asumi/.cache/yuki-chrome-profile/Local State"; fi'
+ExecStart=/usr/bin/google-chrome --remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir=/home/asumi/.cache/yuki-chrome-profile --no-first-run --no-default-browser-check --process-per-site --disable-background-networking
+# 禁止流氓式自动复活：手动关闭窗口或任务管理器结束进程后彻底退出，需要时再手动/脚本拉起
+Restart=no
+KillMode=control-group
+TimeoutStopSec=5
+# cgroup v2 资源护栏：防止渲染进程/扩展死循环吃满 8 核 CPU 或 7.6G 内存导致整机卡死
+Nice=5
+CPUQuota=300%
+MemoryHigh=2500M
+MemoryMax=3500M
+TasksMax=256
+StandardOutput=truncate:/home/asumi/Yuki/logs/yuki-chrome.out
+StandardError=truncate:/home/asumi/Yuki/logs/yuki-chrome.out
+
+[Install]
+WantedBy=default.target
